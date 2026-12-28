@@ -1,0 +1,155 @@
+name: ClickHouse 147814 focused CLD2 regression
+on:
+  push:
+    branches: ['ci/verify-147814-b6165f1']
+permissions:
+  contents: read
+jobs:
+  regression:
+    if: github.repository == 'cloris-lin/ClickHouse'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out PR head
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: b6165f1f378cf19503d9d5a03a1aa8ea9e89b179
+          path: candidate
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /src/Functions/FunctionsLanguageClassification.cpp
+            /tests/queries/0_stateless/02412_nlp.reference
+            /tests/queries/0_stateless/02412_nlp.sql
+            /contrib/cld2-cmake/CMakeLists.txt
+      - name: Check out base for comparison
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 6dae4c685aefcb7a553fb2cb553eaf84b4059974
+          path: baseline
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /src/Functions/FunctionsLanguageClassification.cpp
+      - name: Check out CLD2 pinned by this PR
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ClickHouse/cld2
+          ref: b19c9d5bee6622c1b1efd33264ccca6a76fb0430
+          path: cld2
+          persist-credentials: false
+      - name: Check inputs and extract the real detector, normalizer and insertion loops
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = "b6165f1f378cf19503d9d5a03a1aa8ea9e89b179"
+          test "$(git -C baseline rev-parse HEAD)" = "6dae4c685aefcb7a553fb2cb553eaf84b4059974"
+          test "$(git -C candidate rev-parse HEAD:contrib/cld2)" = "$(git -C cld2 rev-parse HEAD)"
+          python3 - <<'PY'
+          from pathlib import Path
+          import re, json
+          root=Path('candidate')
+          def parts(d):
+              s=Path(d,'src/Functions/FunctionsLanguageClassification.cpp').read_text()
+              start=s.index('struct FunctionDetectLanguageImpl')
+              impl=s[start:s.index('    static void vector(',start)]+'};\n'
+              top=re.search(r'static constexpr auto top_N = \d+;', s)[0]
+              detect_start=s.index('CLD2::DetectLanguageSummary(')
+              after=s.index('&is_reliable);',detect_start)+len('&is_reliable);')
+              return impl,top,s[detect_start:after],s[after:s.index('\n            }\n            else',after)]
+          old=parts('baseline')
+          new=parts('candidate')
+          assert old[:3]==new[:3] and old[3]!=new[3]
+          prefix=root/'tests/queries/0_stateless/02412_nlp'
+          sql=prefix.with_suffix('.sql').read_text().strip().splitlines()[-1]
+          simp,trad=re.findall(r"'([^']+)' AS (?:simplified|traditional)",sql)
+          assert "detectLanguageMixed(concat(simplified, traditional))" in sql
+          expected=prefix.with_suffix('.reference').read_text().splitlines()[-1]
+          assert expected=="['zh']\t0.99"
+          source=r'''
+          #include <compact_lang_det.h>
+          #include <cassert>
+          #include <cstdint>
+          #include <cstring>
+          #include <iostream>
+          #include <string>
+          #include <string_view>
+          #include <vector>
+          using Float32 = float;
+          struct Sink {
+              std::vector<std::string> bytes;
+              void insertData(const char *ptr,size_t n){bytes.emplace_back(ptr,n);}
+          };
+          struct Rows {
+              Sink keys, vals;
+              size_t current_offset=0;
+              float score(size_t i) const {
+                  float f;
+                  assert(vals.bytes.at(i).size()==sizeof(f));
+                  memcpy(&f,vals.bytes.at(i).data(),sizeof(f));
+                  return f;
+              }
+          };
+          '''
+          source+=new[0]+new[1]+'\n'
+          for name,code in [('before',old),('after',new)]:
+              source+='void '+name+r'''(Rows &out, CLD2::Language *result_lang_top3, int32_t *pc) {
+                  auto *keys_data=&out.keys;
+                  auto *values_data=&out.vals;
+                  auto &current_offset=out.current_offset;
+              '''+code[3]+'\n}\n'
+          source+=r'''
+          int main(){
+              const std::string input = '''+json.dumps(simp+trad,ensure_ascii=False)+r''';
+              auto str=input.data();
+              size_t str_len=input.size();
+              CLD2::Language result_lang_top3[top_N];
+              int32_t pc[top_N]{};
+              int bytes[top_N]{};
+              bool is_reliable=false;
+              '''+new[2]+r'''
+              Rows baseline, fixed;
+              before(baseline,result_lang_top3,pc);
+              after(fixed,result_lang_top3,pc);
+              assert((baseline.keys.bytes==std::vector<std::string>{"zh","zh"}));
+              assert(baseline.current_offset==2 && baseline.vals.bytes.size()==2);
+              std::cout<<"Before: zh "<<baseline.score(0)<<" and zh "<<baseline.score(1)<<std::endl;
+              assert((fixed.keys.bytes==std::vector<std::string>{"zh"}));
+              assert(fixed.current_offset==1 && fixed.vals.bytes.size()==1);
+              assert(fixed.score(0)==0.99f);
+              std::cout<<"After: ['zh']\t"<<fixed.score(0)<<std::endl;
+              CLD2::Language langs[]={CLD2::CHINESE, CLD2::ENGLISH, CLD2::CHINESE_T};
+              int32_t pct[]={40,35,25};
+              after(fixed,langs,pct);
+              assert((fixed.keys.bytes==std::vector<std::string>{"zh","zh","en"}));
+              assert(fixed.current_offset==3 && fixed.score(1)==0.65f && fixed.score(2)==0.35f);
+              int32_t zero[]={0,0,0};
+              after(fixed,langs,zero);
+              assert(fixed.current_offset==3 && fixed.keys.bytes.size()==3 && fixed.vals.bytes.size()==3);
+              int trials=0;
+              for(int a=1;a<=99;++a){
+                  CLD2::Language same[]={CLD2::CHINESE_T,CLD2::CHINESE,CLD2::ENGLISH};
+                  int32_t p[]={a,100-a,0};
+                  Rows x;
+                  after(x,same,p);
+                  assert(x.current_offset==1 && x.keys.bytes.size()==1 && x.keys.bytes[0]=="zh" && x.score(0)==1.0f);
+                  ++trials;
+              }
+              assert(trials==99);
+              std::cout<<"PASS: 1 CLD2 regression, 2 row/offset cases and "<<trials<<" percentage splits"<<std::endl;
+          }
+          '''
+          Path('verify.cpp').write_text(source)
+          cm=(root/'contrib/cld2-cmake/CMakeLists.txt').read_text()
+          files=re.findall(r'/internal/([a-zA-Z0-9_]+\.cc)"',cm)
+          assert len(files)==24
+          Path('sources.txt').write_text(''.join("cld2/internal/"+name+"\n" for name in files))
+          PY
+      - name: Compile and run the isolated C++ regression with real CLD2 and in-memory output sinks
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t sources < sources.txt
+          clang++ -std=c++20 -O0 -Wno-c++11-narrowing -Icld2/public "${sources[@]}" verify.cpp -o verify
+          ./verify | tee log.txt
+          grep -Fq 'PASS: 1 CLD2 regression, 2 row/offset cases and 99 percentage splits' log.txt
+          cat log.txt >> "$GITHUB_STEP_SUMMARY"
