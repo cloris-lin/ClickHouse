@@ -66,6 +66,7 @@ jobs:
           expected=prefix.with_suffix('.reference').read_text().splitlines()[-1]
           assert expected=="['zh']\t0.99"
           source=r'''
+          #include <cstdio>
           #include <compact_lang_det.h>
           #include <cassert>
           #include <cstdint>
